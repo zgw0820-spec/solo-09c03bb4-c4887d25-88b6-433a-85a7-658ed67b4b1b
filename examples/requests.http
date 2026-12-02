@@ -1,0 +1,39 @@
+# Demo requests for the route-release control plane.
+# Use with VS Code REST Client, or just copy the curl commands.
+
+@base = http://localhost:8000
+@envoy = http://localhost:10000
+@admin = http://localhost:9901
+
+### Current table being served
+GET {{base}}/route-table
+
+### On-call view for the real Envoy (node id from envoy/envoy.yaml)
+GET {{base}}/proxies/edge-proxy-1/versions
+
+### Everything known about that proxy
+GET {{base}}/proxies/edge-proxy-1
+
+### All proxies (includes synthetic demo clients)
+GET {{base}}/proxies
+
+### All versions
+GET {{base}}/versions
+
+### Publish a good release
+POST {{base}}/demo/publish?version=v1
+
+### Publish a table Envoy rejects (unknown cluster + validate_clusters)
+POST {{base}}/demo/publish?version=v2-bad&broken=true
+
+### Recover
+POST {{base}}/demo/publish?version=v3
+
+### Request through Envoy: response header x-route-version shows the release
+GET {{envoy}}/healthz
+
+### Which version Envoy is actually running
+GET {{admin}}/config_dump?resource=dynamic_route_configs
+
+### Envoy RDS accept/reject counters
+GET {{admin}}/stats?filter=rds.local_route

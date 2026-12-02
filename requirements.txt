@@ -1,0 +1,5 @@
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+grpcio==1.86.0
+protobuf==7.36.2
+xds-protos==1.86.0

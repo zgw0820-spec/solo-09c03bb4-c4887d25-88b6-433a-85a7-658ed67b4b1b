@@ -1,0 +1,29 @@
+services:
+  control-plane:
+    build: .
+    image: route-release-control-plane:dev
+    environment:
+      HTTP_PORT: "8000"
+      GRPC_PORT: "18000"
+      MAX_PENDING_VERSIONS_PER_PROXY: "2"
+    ports:
+      - "8000:8000"
+      - "18000:18000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  envoy:
+    image: envoyproxy/envoy:v1.35.0
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "10000:10000"
+      - "9901:9901"
