@@ -27,3 +27,26 @@ services:
     ports:
       - "10000:10000"
       - "9901:9901"
+
+  # Optional self-check fleet of hundreds of async RDS clients.  Not started by
+  # default:  docker compose --profile stress up --build stress
+  # Override the fleet size with STRESS_N=200.  The driver runs scale, slow
+  # reader and same-id switch scenarios and exits non-zero on any failure.
+  stress:
+    build: .
+    image: route-release-control-plane:dev
+    profiles: ["stress"]
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    command:
+      - python
+      - scripts/stress_async.py
+      - --mode
+      - all
+      - --n
+      - "${STRESS_N:-100}"
+      - --http
+      - "http://control-plane:8000"
+      - --grpc
+      - "control-plane:18000"

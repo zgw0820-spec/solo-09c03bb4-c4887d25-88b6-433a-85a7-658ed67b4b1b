@@ -22,6 +22,10 @@ class Settings:
     http_port: int = 8000
     grpc_host: str = "0.0.0.0"
     grpc_port: int = 18000
+    # Retained for configuration compatibility (the old sync server sized its
+    # ThreadPoolExecutor with this).  The RDS server is now grpc.aio: all
+    # streams share one event-loop thread and no per-stream worker pool is
+    # created, so this value no longer limits the number of proxies.
     grpc_max_workers: int = 64
     max_pending_versions_per_proxy: int = 2
 

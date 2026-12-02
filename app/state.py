@@ -26,6 +26,7 @@ All public methods are thread-safe.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import threading
 import time
@@ -45,6 +46,10 @@ class VersionRecord:
     version: str
     table: dict
     seq: int = 0
+    # The parsed RouteConfiguration is built once per release and reused for
+    # every proxy/stream instead of re-parsing the proto-JSON under the state
+    # lock on every fan-out.
+    config: route_pb2.RouteConfiguration | None = None
 
 
 @dataclass
@@ -117,6 +122,11 @@ class Mailbox:
     newer response strictly supersedes an older undelivered one.  Dropping the
     oldest queued response keeps a slow reader from growing memory without
     bound, and the newest state always survives.
+
+    The synchronous ``get``/``put`` API is used by the state-machine tests and
+    by bookkeeping callers (HTTP/worker threads); the async ``aget`` API is
+    used by the grpc.aio pump and is woken immediately across threads via
+    :meth:`asyncio.Future` callbacks scheduled with ``call_soon_threadsafe``.
     """
 
     def __init__(self, maxsize: int) -> None:
@@ -124,6 +134,9 @@ class Mailbox:
         self._maxsize = maxsize
         self._cond = threading.Condition()
         self._closed = False
+        # Async waiters belong to the single gRPC event-loop thread.  They are
+        # only touched under ``_cond`` and resolved through the loop.
+        self._async_waiters: set[asyncio.Future] = set()
 
     def put(self, item: Delivery) -> Delivery | None:
         """Enqueue ``item``; return the evicted oldest delivery, if any."""
@@ -136,7 +149,10 @@ class Mailbox:
                 evicted = self._items.popleft()
             self._items.append(item)
             self._cond.notify()
-            return evicted
+            waiters = list(self._async_waiters)
+            self._async_waiters.clear()
+        _wake_async_waiters(waiters)
+        return evicted
 
     def get(self, timeout: float) -> Delivery | None:
         with self._cond:
@@ -146,6 +162,40 @@ class Mailbox:
                 return self._items.popleft()
             return None
 
+    async def aget(self, timeout: float = 0.25) -> Delivery | None:
+        """Wait for the next delivery without blocking the event loop.
+
+        Returns ``None`` on timeout or when the mailbox is closed.  The caller
+        re-checks stream/context liveness after a timeout.
+        """
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            with self._cond:
+                if self._items:
+                    return self._items.popleft()
+                if self._closed:
+                    return None
+                waiter: asyncio.Future[None] = loop.create_future()
+                self._async_waiters.add(waiter)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                with self._cond:
+                    self._async_waiters.discard(waiter)
+                return None
+            try:
+                await asyncio.wait_for(waiter, timeout=remaining)
+            except asyncio.TimeoutError:
+                with self._cond:
+                    self._async_waiters.discard(waiter)
+                return None
+            except asyncio.CancelledError:
+                with self._cond:
+                    self._async_waiters.discard(waiter)
+                raise
+            # Woken by put()/close(); loop back and take the item under lock.
+
     def close(self) -> bool:
         with self._cond:
             if self._closed:
@@ -153,7 +203,10 @@ class Mailbox:
             self._closed = True
             self._items.clear()
             self._cond.notify_all()
-            return True
+            waiters = list(self._async_waiters)
+            self._async_waiters.clear()
+        _wake_async_waiters(waiters)
+        return True
 
     def remove(self, nonce: str) -> bool:
         """Drop an undelivered response by nonce. Returns ``True`` if removed."""
@@ -169,6 +222,24 @@ class Mailbox:
     def closed(self) -> bool:
         with self._cond:
             return self._closed
+
+
+def _resolve_async_waiter(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+def _wake_async_waiters(waiters: list[asyncio.Future]) -> None:
+    for future in waiters:
+        if future.done():
+            continue
+        try:
+            loop = future.get_loop()
+        except RuntimeError:
+            continue
+        # put()/close() may run on an HTTP or test thread; only the loop may
+        # resolve the future.
+        loop.call_soon_threadsafe(_resolve_async_waiter, future)
 
 
 class RouteState:
@@ -201,14 +272,17 @@ class RouteState:
         HTTP caller without creating a version.
         """
 
-        routes.build_route_config(table)  # raises on invalid proto-JSON
+        config = routes.build_route_config(table)  # raises on invalid proto-JSON
         with self._lock:
             if version is None:
                 version = f"v{next(self._version_seq)}"
             if version in self._versions:
                 raise ValueError(f"version {version!r} already exists")
             record = VersionRecord(
-                version=version, table=table, seq=next(self._release_seq)
+                version=version,
+                table=table,
+                seq=next(self._release_seq),
+                config=config,
             )
             self._versions[version] = record
             self._current_version = version
@@ -405,11 +479,14 @@ class RouteState:
             version_seq=record.seq,
         )
         proxy.sent_count += 1
+        config = record.config
+        if config is None:  # records created before the config cache existed
+            config = routes.build_route_config(record.table)
         evicted = mailbox.put(
             Delivery(
                 version=record.version,
                 nonce=nonce,
-                config=routes.build_route_config(record.table),
+                config=config,
             )
         )
         # The mailbox is capped; if it dropped an undelivered response, that

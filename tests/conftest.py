@@ -1,17 +1,21 @@
-"""Test fixtures: a real RDS gRPC server on a loopback port, plus helpers."""
+"""Test fixtures: a real RDS gRPC (aio) server on a loopback port, plus helpers.
+
+The server runs the asyncio RDS servicer on one dedicated loop thread -- the
+same runtime shape as ``python -m app.server`` -- while the tests' synthetic
+clients are ordinary synchronous gRPC clients, which exercise the real wire
+protocol against it.
+"""
 
 from __future__ import annotations
 
 import socket
-from concurrent import futures
 
-import grpc
 import pytest
-from envoy.service.route.v3 import rds_pb2_grpc
 
 from app.main import create_app
 from app.rds_service import RouteDiscoveryService
 from app.routes import default_route_table
+from app.server import AioGrpcRuntime
 from app.state import RouteState
 
 
@@ -26,14 +30,11 @@ class Stack:
         self.state = RouteState(max_pending_per_proxy=max_pending)
         self.state.publish(default_route_table(), version="v0")
         self.port = free_port()
-        self.server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="rds-test")
+        self.servicer = RouteDiscoveryService(self.state)
+        self.grpc = AioGrpcRuntime(
+            self.state, "127.0.0.1", self.port, servicer=self.servicer
         )
-        rds_pb2_grpc.add_RouteDiscoveryServiceServicer_to_server(
-            RouteDiscoveryService(self.state), self.server
-        )
-        self.server.add_insecure_port(f"127.0.0.1:{self.port}")
-        self.server.start()
+        self.grpc.start()
         self.app = create_app(self.state)
         self.target = f"127.0.0.1:{self.port}"
 
@@ -44,7 +45,7 @@ class Stack:
         return self.state.publish(table, version=version).version
 
     def stop(self) -> None:
-        self.server.stop(grace=1).wait()
+        self.grpc.stop()
 
 
 @pytest.fixture
